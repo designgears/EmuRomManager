@@ -29,7 +29,11 @@ class FileManager:
         self.files: Dict[str, Dict] = {}
         self.choices: Dict[str, str] = {}
         self.titles_db_path = os.path.join(script_dir, "titledb", "titles.json")
-        self.titles_db_url = "https://tinfoil.media/repo/db/titles.json"
+        self.titles_db_urls = [
+            "https://raw.githubusercontent.com/blawar/titledb/master/US.en.json",
+            "https://tinfoil.media/repo/db/titles.json",
+        ]
+        self.titles_db_max_age_seconds = 24 * 60 * 60
         self.load_count = 0
         self.chunk_size = 100
         self.game_manager = game_manager
@@ -54,35 +58,58 @@ class FileManager:
                 self.choices[key] = f"{file_data['name']} {file_data['id']}"
 
     def sort_files_by_rank(self) -> None:
-        sorted_keys = sorted(self.files, key=lambda x: self.files[x].get('rank', 999999))
+        def rank_key(key: str) -> int:
+            rank = self.files[key].get('rank')
+            return rank if rank is not None else 999999
+
+        sorted_keys = sorted(self.files, key=rank_key)
         self.files = {key: self.files[key] for key in sorted_keys}
 
     def type_check(self, check_digit: str) -> str:
         type_mapping = {"000": "base", "800": "update"}
         return type_mapping.get(check_digit, "dlc")
 
-    def download_titles_db(self) -> bool:
-        try:
-            response = requests.get(self.titles_db_url)
-            response.raise_for_status()
-            with open(self.titles_db_path, 'wb') as file:
-                file.write(response.content)
+    def should_refresh_titles_db(self) -> bool:
+        if not os.path.exists(self.titles_db_path):
             return True
-        except requests.RequestException as e:
-            print(f"Failed to download titles.json: {e}")
-            return False
+        try:
+            file_age_seconds = time.time() - os.path.getmtime(self.titles_db_path)
+            return file_age_seconds > self.titles_db_max_age_seconds
+        except OSError:
+            return True
+
+    def download_titles_db(self) -> bool:
+        for url in self.titles_db_urls:
+            try:
+                response = requests.get(url, timeout=30)
+                response.raise_for_status()
+                with open(self.titles_db_path, 'wb') as file:
+                    file.write(response.content)
+                print(f"Downloaded titles database from {url}")
+                return True
+            except requests.RequestException as e:
+                print(f"Failed to download titles.json from {url}: {e}")
+        return False
 
     def scan_files(self, directory, pattern):
         scanned_files = []
         stack = [directory]
         while stack:
             current_dir = stack.pop()
-            with os.scandir(current_dir) as it:
-                for entry in it:
-                    if entry.is_dir(follow_symlinks=False):
-                        stack.append(entry.path)
-                    elif entry.is_file(follow_symlinks=False) and pattern.search(entry.name):
-                        scanned_files.append(entry.path)
+            try:
+                with os.scandir(current_dir) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            elif entry.is_file(follow_symlinks=False) and pattern.search(entry.name):
+                                scanned_files.append(entry.path)
+                        except PermissionError:
+                            # Skip files/directories we cannot inspect.
+                            continue
+            except (PermissionError, FileNotFoundError, NotADirectoryError):
+                # Skip paths that are unreadable or changed during scan.
+                continue
         return scanned_files
 
     def refresh_files_thread(self, directory: str) -> None:
@@ -95,7 +122,10 @@ class FileManager:
         self.files.clear()
         self.choices.clear()
 
-        titles_db_available = os.path.exists(self.titles_db_path) or self.download_titles_db()
+        if self.should_refresh_titles_db():
+            titles_db_available = self.download_titles_db()
+        else:
+            titles_db_available = True
         scanned_files = self.scan_files(directory, NSZ_PATTERN)
 
         for filename in scanned_files:
@@ -125,12 +155,14 @@ class FileManager:
                     data = json.load(file)
                     for title in data:
                         title_data = data[title]
-                        if title_data['id']:
-                            key = title_data['id'][:-3]
-                            if self.type_check(title_data['id'][-3:]) == "base" and key in self.files:
-                                self.choices[key] = f"{title_data['name']} {title_data['id']}"
-                                del title_data['description']
-                                del title_data['regions']
+                        title_id = title_data.get('id')
+                        if title_id:
+                            key = title_id[:-3]
+                            if self.type_check(title_id[-3:]) == "base" and key in self.files:
+                                title_name = title_data.get('name') or self.files[key].get('name') or ""
+                                self.choices[key] = f"{title_name} {title_id}"
+                                title_data.pop('description', None)
+                                title_data.pop('regions', None)
                                 self.files[key].update(title_data)
             except (json.JSONDecodeError, IOError) as e:
                 print(f"Error reading titles database: {e}")
